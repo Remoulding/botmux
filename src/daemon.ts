@@ -1,5 +1,6 @@
 import { createdGroupWorkingDir } from './services/created-groups-store.js';
 import { configuredCliExecutionMode, delegatedCliExecutionAllowed } from './core/cli-execution-mode.js';
+import { advancePendingStreamingCardTurn } from './core/streaming-card-post-slot.js';
 import { resolveNativeScheduledControlActor } from './core/scheduled-control-actor.js';
 import { admitDelegatedSlashTurn, queuedOpeningHasTail, sessionDelegatedSlashCommands } from './core/remote-runner-slash.js';
 import { sandboxWithholdsBotSecret } from './adapters/cli/sandbox-mode.js';
@@ -56,6 +57,7 @@ import {
 } from './core/report-source-reply.js';
 import { privateReplyEnabled, sendPrivateReply } from './core/private-reply.js';
 import { buildZeroPromptInput, zeroPromptInjectionForBot, sessionPromptInjection, type PromptInjection } from './core/prompt-injection.js';
+import { plannedOpeningBackendType } from './core/opening-backend.js';
 import { stripDispatchCompletionProtocol } from './core/dispatch.js';
 import { withConfiguredBotOwner } from './core/bot-owner-attribution.js';
 import { readCanonicalBotActorOwnerBindings } from './core/bot-actor-owner-binding.js';
@@ -645,7 +647,7 @@ import { initialDispatchLifecycle } from './core/dispatch-lifecycle.js';
 import { applyDispatchLaunchBinding, registerDispatchLaunchBinding } from './core/dispatch-launch-binding.js';
 import { projectCoordinator, resolveProjectGroupCardRuntime } from './services/project-coordinator-runtime.js';
 import { createProjectCardRuntimeSync } from './services/project-card-runtime-sync.js';
-import { listProjectGroups } from './services/project-group-store.js';
+import { listProjectGroups, type ProjectGroupState } from './services/project-group-store.js';
 import {
   addProjectWorkerIfNeeded,
   evaluateProjectDispatchPolicy,
@@ -1221,7 +1223,7 @@ import { CODEX_ASYNC_RESTORE_ASK_ORIGIN, deliverCodexAsyncAnswer, codexAsyncAnsw
 import { resolveDocumentAskDelivery } from './core/doc-comment-ask.js';
 import { isHumanOpenId } from './im/lark/client.js';
 import { submitDocumentAskReply } from './core/ask-broker.js';
-import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin } from './core/ask-types.js';
+import { shouldReturnAskStartupNotReady, isNativeAsyncAskOrigin, NATIVE_STANDALONE_ASK_ORIGIN } from './core/ask-types.js';
 import { computeCocoPickerKeys } from './core/coco-picker-keys.js';
 import { createLarkAskCardDispatcher } from './im/lark/ask-card.js';
 import { replyCardAskTarget } from './core/turn-reply-ask.js';
@@ -5754,6 +5756,7 @@ async function sessionReply(
     logger.debug(`[lark-transport] suppressed reply for no-transport session (app=${appId} anchor=${anchor.substring(0, 16)})`);
     return '';
   }
+  let effectiveGroupUuid = opts?.uuid;
   if (ds && privateReplyEnabled(ds.session)) {
     await assertSendTopicsAvailable(appId,
       [opts?.replyTarget?.mode === 'thread' ? opts.replyTarget.rootMessageId : anchor],
@@ -5764,6 +5767,12 @@ async function sessionReply(
         senderIsBot: opts?.replyContext?.requesterIsBot ?? (opts?.replyContext?.requesterOpenId ? false : opts?.replyContext?.replyTargetSenderIsBot) ?? ds.session.turnReplyContexts?.[turnId ?? '']?.replyTargetSenderIsBot, beforeWrite: opts?.beforeWrite, failClosed: !!opts?.replyContext,
       });
     if (privateMessageId !== undefined) return privateMessageId;
+    if (effectiveGroupUuid) {
+      effectiveGroupUuid = `pf_${createHash('sha256')
+        .update(JSON.stringify(['botmux.session-reply.private-fallback.v1', effectiveGroupUuid]), 'utf8')
+        .digest('hex')
+        .slice(0, 32)}`;
+    }
   }
   const hookContext = ds ? {
     sessionId: ds.session.sessionId,
@@ -5853,6 +5862,18 @@ async function sessionReply(
   // from activeSessions BEFORE sending the close-confirmation reply, so by
   // the time we run, ds is gone — but the anchor (chatId, oc_xxx) is enough
   // to know we should sendMessage, not reply_in_thread to a non-message-id.
+  const deriveTopicRedirectUuid = (
+    uuid: string | undefined,
+    rootMessageId: string,
+  ): string | undefined => {
+    if (!uuid) return undefined;
+    const digest = createHash('sha256')
+      .update(JSON.stringify(['botmux.session-reply.topic-redirect.v1', uuid, rootMessageId]), 'utf8')
+      .digest('hex')
+      .slice(0, 32);
+    return `tr_${digest}`;
+  };
+
   if (ds?.scope === 'chat' || anchor.startsWith('oc_')) {
     const chatId = ds?.chatId ?? anchor;
     if (opts?.quoteMessageId) {
@@ -5862,7 +5883,7 @@ async function sessionReply(
           content,
           msgType,
           false,
-          opts.uuid,
+          effectiveGroupUuid,
         );
       } catch (err) {
         if (!(err instanceof MessageWithdrawnError) || getBot(appId).config.topicUnavailablePolicy === 'stop') throw err;
@@ -5871,7 +5892,7 @@ async function sessionReply(
           `[routing] VC IM quote target withdrawn (${opts.quoteMessageId}); `
           + 'falling back to one stable-UUID chat message',
         );
-        return sendWithHookPolicy(chatId, content, msgType, opts.uuid);
+        return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
       }
     }
     if (opts?.replyTarget?.mode === 'thread' || opts?.replyTarget?.mode === 'quote') {
@@ -5880,7 +5901,7 @@ async function sessionReply(
         content,
         msgType,
         opts.replyTarget.mode === 'thread',
-        opts.uuid,
+        effectiveGroupUuid,
       );
     }
     if (opts?.replyTarget?.mode === 'plain') {
@@ -5892,13 +5913,19 @@ async function sessionReply(
       if (ds?.scope === 'chat' && ds.session.rootMessageId) {
         const mode = await getChatMode(appId, chatId, { forceRefresh: true });
         if (mode === 'topic') {
-          return replyWithHookPolicy(ds.session.rootMessageId, content, msgType, true, opts.uuid);
+          return replyWithHookPolicy(
+            ds.session.rootMessageId,
+            content,
+            msgType,
+            true,
+            deriveTopicRedirectUuid(effectiveGroupUuid, ds.session.rootMessageId),
+          );
         }
       }
-      return sendWithHookPolicy(chatId, content, msgType, opts.uuid);
+      return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
     }
     if (opts?.placement === 'chat') {
-      return sendWithHookPolicy(chatId, content, msgType, opts.uuid);
+      return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
     }
     if (opts?.placement === 'topic') {
       const topicKey = opts.meetingTopicKey;
@@ -5908,12 +5935,12 @@ async function sessionReply(
       const root = await ensureVcMeetingListenerTopicRoot(
         config.session.dataDir,
         topicKey,
-        () => sendWithHookPolicy(chatId, content, msgType, opts.uuid),
+        () => sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid),
       );
       if (root.created) {
         return root.rootMessageId;
       }
-      return replyWithHookPolicy(root.rootMessageId, content, msgType, true, opts.uuid);
+      return replyWithHookPolicy(root.rootMessageId, content, msgType, true, effectiveGroupUuid);
     }
     if (ds?.scope === 'chat') {
       const fresh = sessionStore.readSessionRowFromDisk(ds.session.sessionId, ds.larkAppId);
@@ -5930,21 +5957,27 @@ async function sessionReply(
       // (drives the real sessionReply) and test/reply-target-fallback.test.ts
       // (the resolveSessionReplyTarget × fallbackTurnId composition it relies on).
       const target = resolveSessionReplyTarget(ds, fallbackTurnId(ds, turnId));
-      if (target.mode === 'thread') return replyWithHookPolicy(target.rootMessageId, content, msgType, true, opts?.uuid);
-      if (target.mode === 'quote') return replyWithHookPolicy(target.rootMessageId, content, msgType, false, opts?.uuid);
+      if (target.mode === 'thread') return replyWithHookPolicy(target.rootMessageId, content, msgType, true, effectiveGroupUuid);
+      if (target.mode === 'quote') return replyWithHookPolicy(target.rootMessageId, content, msgType, false, effectiveGroupUuid);
       if (ds.session.rootMessageId && !ds.session.externalTriggerTopicless) {
         const mode = await getChatMode(appId, chatId, { forceRefresh: true });
         if (mode === 'topic') {
           logger.warn(`[routing] Chat-scope session ${ds.session.sessionId.substring(0, 8)} is now topic-mode; replying in original thread ${ds.session.rootMessageId.substring(0, 12)}`);
-          return replyWithHookPolicy(ds.session.rootMessageId, content, msgType, true, opts?.uuid);
+          return replyWithHookPolicy(
+            ds.session.rootMessageId,
+            content,
+            msgType,
+            true,
+            deriveTopicRedirectUuid(effectiveGroupUuid, ds.session.rootMessageId),
+          );
         }
       }
     }
-    return sendWithHookPolicy(chatId, content, msgType, opts?.uuid);
+    return sendWithHookPolicy(chatId, content, msgType, effectiveGroupUuid);
   }
 
   if (opts?.placement === 'chat' && ds && opts.sourceSessionId === ds.session.sessionId) {
-    return sendWithHookPolicy(ds.chatId, content, msgType, opts.uuid);
+    return sendWithHookPolicy(ds.chatId, content, msgType, effectiveGroupUuid);
   }
 
   // Thread-scope (or unknown / legacy): reply in thread.
@@ -5952,9 +5985,9 @@ async function sessionReply(
     throw new Error('plain frozen reply target is invalid for a thread-scoped session');
   }
   if (opts?.replyTarget?.mode === 'thread' || opts?.replyTarget?.mode === 'quote') {
-    return replyWithHookPolicy(opts.replyTarget.rootMessageId, content, msgType, opts.replyTarget.mode === 'thread', opts.uuid);
+    return replyWithHookPolicy(opts.replyTarget.rootMessageId, content, msgType, opts.replyTarget.mode === 'thread', effectiveGroupUuid);
   }
-  return replyWithHookPolicy(anchor, content, msgType, true, opts?.uuid);
+  return replyWithHookPolicy(anchor, content, msgType, true, effectiveGroupUuid);
 }
 
 // Test seams: drive the real sessionReply (the chat-scope thread/top-level
@@ -7514,7 +7547,8 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
   ds.streamingCardForced = undefined;
   const previousUsageLimit = ds.usageLimit;
   const previousStatus = ds.lastScreenStatus === 'limited' && previousUsageLimit ? 'limited' : 'idle';
-  if (ds.streamCardId && workerHasInitialized(ds)) {
+  const alreadyParked = !!ds.streamCardNonce && ds.parkedStreamCardNonce === ds.streamCardNonce;
+  if (ds.streamCardId && workerHasInitialized(ds) && !alreadyParked) {
     const readUrl = readableTerminalUrlFor(ds);
     const dsBotCfg = getBot(ds.larkAppId).config;
     const effectiveCliId = ds.session.cliId ?? dsBotCfg.cliId;
@@ -7578,9 +7612,7 @@ function beginNewTurn(ds: DaemonSession, title: string, turnId: string, opts: { 
   // AFTER this point belongs to an older turn (type-ahead admits the follow-up
   // while the previous turn is still running) and must not relabel this card.
   ds.currentTurnId = turnId;
-  ds.streamCardPending = true;
-  ds.streamCardPendingTurnId = turnId;
-  ds.streamCardTurnGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
+  advancePendingStreamingCardTurn(ds, turnId);
   ds.currentTurnTitle = title.substring(0, 50);
   ds.currentImageKey = undefined;
   try {
@@ -12464,6 +12496,9 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
         : askSession.session.rootMessageId,
     });
   }
+  if (boundAsk.originKind === NATIVE_STANDALONE_ASK_ORIGIN && !boundAsk.requestId) {
+    return jsonRes(res, 409, { ok: false, error: 'native_question_request_required' });
+  }
   if (askSession?.session.vcMeetingReceiver) {
     // A meeting receiver ask would post a Lark card outside the managed action
     // ledger/provider-idempotency boundary. Durable replay could therefore
@@ -12646,6 +12681,38 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
       : undefined, presentation)
     : await registerAskForResponse({ ...askInput, ...presentation }, res);
   if (res.destroyed) return;
+
+  if (boundAsk.originKind === NATIVE_STANDALONE_ASK_ORIGIN && askSession && result.kind === 'answered') {
+    const actor = askAnswerActorFor(result);
+    const byIsBot = actor?.botSender === true || isKnownPeerBot(config.session.dataDir, askSession.larkAppId, result.by);
+    const byType = byIsBot ? true : actor ? (actor.senderType === 'user' ? false : undefined) : false;
+    const sender = await resolveSender(askSession.larkAppId, result.by, byIsBot ? 'bot' : 'user');
+    const trustedCaller = await trustedCallerForInboundTurn(boundAsk.larkAppId, result.by, actor?.memberUnionId, byType);
+    if (!askGeneration || !isCurrentRoutingGeneration(askGeneration) || askSession.worker !== askWorker) {
+      return jsonRes(res, 409, { ok: false, error: 'async_answer_not_delivered' });
+    }
+    const question = boundAsk.questions[0];
+    const text = result.customAnswers?.[0]?.trim() || result.comment?.trim()
+      || result.answers[0].map(key => question.options.find(option => option.key === key)!.label).join('\n');
+    const turnId = `native-question-answer-${boundAsk.requestId}`;
+    const replyRoot = boundAsk.rootMessageId
+      ?? (askTurnTarget?.mode === 'thread' ? askTurnTarget.rootMessageId : undefined);
+    beginReplyTargetTurn(askSession, replyRoot, turnId, new Date().toISOString(), {
+      senderOpenId: result.by, participants: [{ openId: result.by, isBot: byIsBot }], inThread: !!replyRoot,
+    });
+    await noteTurnReceived(askSession, turnId, text, sender, turnId);
+    const trustedController = trustedSessionController(askSession);
+    if (!isCurrentRoutingGeneration(askGeneration) || askSession.worker !== askWorker
+      || !sendWorkerSessionInput(askSession, { type: 'message', content: text,
+        nativeQuestionAnswer: { requestId: boundAsk.requestId! }, turnId, atMostOnce: true,
+        ...(trustedCaller ? { trustedCaller } : {}), ...(trustedController ? { trustedController } : {}) })) {
+      return jsonRes(res, 409, { ok: false, error: 'async_answer_not_delivered' });
+    }
+    beginNewTurn(askSession, '原生异步提问答复', turnId);
+    markSessionActivity(askSession);
+    sessionStore.updateSession(askSession.session);
+    logger.info(`[${boundAsk.sessionId.slice(0, 8)}] native question ${boundAsk.requestId} answer admitted as ${turnId}`);
+  }
 
   if (asyncInput && askSession && result.kind === 'answered') {
     const isCurrent = isAsyncAskCurrent;
@@ -23899,10 +23966,11 @@ function buildReservedInitialInput(
       logger.warn('Failed to stage merged session input');
     }
   }
+  const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId;
   const built = buildNewTopicCliInput(
     ds.pendingPrompt ?? '',
     ds.session.sessionId,
-    ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? botCfg.cliId,
+    openingCliId,
     ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? botCfg.cliPathOverride,
     ds.pendingAttachments,
     ds.pendingMentions,
@@ -23926,15 +23994,15 @@ function buildReservedInitialInput(
       // auto-start passes this via pendingChatContext).
       chatContext: ds.pendingChatContext,
       groupJoinContext: ds.pendingGroupJoinContext,
-      // #794 后续：opening 也走 hook 注入（sender/mentions 进 envelope，PTY 文本
-      // 只剩正文）。turnId 必须与 forkReservedInitialSession 传给 forkWorker 的
+      // #794 后续：opening 也走 hook 注入（sender/mentions/availableBots 进 envelope，
+      // PTY 文本只剩正文）。turnId 必须与 forkReservedInitialSession 传给 forkWorker 的
       // 权威 turnId 一致（= 最终 managedTurnOrigin.turnId），sidecar 才能被 claim。
       // raw 命令冷启动（pendingRawInput）的 buffered follow-up 走 raw_input IPC
       // 延迟发送，turnId 权威流不同，暂不启用 hook，保持 inline。
       turnId: ds.pendingRawInput
         ? undefined
         : (ds.pendingTurnId ?? ds.session.pendingRepoSetup?.turnId),
-      sessionBackendType: ds.session.backendType,
+      sessionBackendType: plannedOpeningBackendType(ds, openingCliId, botCfg),
       promptInjection: sessionPromptInjection(ds),
       linkRefMode: ds.pendingLinkRefMode,
       // Reserved initial admission is the fresh launch owned by this session.
@@ -33089,7 +33157,7 @@ async function handleThreadReplyAdmitted(
             // sendWorkerInput 的权威 turnId（parsed.messageId）一致，sidecar 可被 claim。
             turnId: parsed.messageId,
             linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
-            sessionBackendType: ds.session.backendType,
+            sessionBackendType: ds.initConfig?.backendType ?? ds.session.backendType,
             // This opening is being delivered to an already-running worker.
             // Preserve the identity mode that worker was actually launched
             // with; legacy empty-start sessions can reach this path after a
@@ -33301,9 +33369,7 @@ async function handleThreadReplyAdmitted(
     // image_key (for example an old Claude Code frame) can be reused on the
     // new Worker card until the next screenshot upload, which makes a fresh
     // @mention appear to resurrect the wrong CLI UI.
-    ds.streamCardPending = true;
-    ds.streamCardPendingTurnId = parsed.messageId;
-    ds.streamCardTurnGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
+    advancePendingStreamingCardTurn(ds, parsed.messageId);
     // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it):
     // without clearing, a previous turn's deliberate-silence marker survives the
     // re-fork and mislabels THIS turn's idle card 「已处理 · 判定无需回复」.
@@ -33531,10 +33597,11 @@ async function handleThreadReplyAdmitted(
     // opening 的 hook 会领到这份从没发出去的 speculative reminder → 双注入。
     let wrappedInput: CliTurnPayload;
     if (openingTurn) {
+      const openingCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId;
       wrappedInput = buildNewTopicCliInput(
         reforkContent,
         ds.session.sessionId,
-        ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? dsBotCfgForFork.cliId,
+        openingCliId,
         ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? dsBotCfgForFork.cliPathOverride,
         attachments,
         parsed.mentions,
@@ -33559,7 +33626,12 @@ async function handleThreadReplyAdmitted(
           // queued dashboard 场景的 turnId 是合成的，权威流不同，保持 inline。
           turnId: queuedHasDurableTail ? undefined : parsed.messageId,
           linkRefSourceType: parsed.msgType === 'interactive' ? 'card' : 'user_message',
-          sessionBackendType: ds.session.backendType,
+          sessionBackendType: plannedOpeningBackendType(
+            { initConfig: undefined, session: ds.session },
+            openingCliId,
+            dsBotCfgForFork,
+          ),
+          freshColdOpening: !openingResume,
           larkToolResume: openingResume,
           promptInjection: sessionPromptInjection(ds),
         },
@@ -34869,9 +34941,7 @@ async function handleDocCommentAdmitted(ctx: DocCommentContext, routeRetry = 0):
       parkStreamCard(ds);
       ds.streamCardId = undefined;
       ds.streamCardNonce = undefined;
-      ds.streamCardPending = true;
-      ds.streamCardPendingTurnId = turnId;
-      ds.streamCardTurnGeneration = (ds.streamCardTurnGeneration ?? 0) + 1;
+      advancePendingStreamingCardTurn(ds, turnId);
       // Same new-turn bookkeeping as beginNewTurn (this branch bypasses it) —
       // see the Lark-message re-fork branch above.
       ds.messageListenerCompletedTurnId = undefined;
@@ -36305,6 +36375,11 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     onCodexCapacitySettle: settleCodexCapacityFallback,
     loadScheduledTaskForIdentity: (appId, taskId) =>
       readScheduledTaskFromAuthority(scheduleAuthorityStore, appId, taskId),
+    loadScheduledTaskForInput: (appId, taskId) => {
+      if (!scheduleAuthorityStore) throw new Error('schedule authority unavailable');
+      const record = scheduleAuthorityStore.getRecord(appId, taskId);
+      return record?.state !== 'revoked' ? record?.task : undefined;
+    },
     onTriggerTurnStarted: (ds, title, turnId) => beginNewTurn(ds, title, turnId),
     closeSession(ds: DaemonSession): Promise<boolean> {
       // Route through the dashboard-aware helper so session.exited / session.update
@@ -36857,12 +36932,23 @@ export async function startDaemon(botIndex?: number): Promise<void> {
         const dispatchTrustedCaller = trustedCallerForTurn(
           cfg.larkAppId, sourceOpenId, operation.callerUnionId, true,
         );
+        const liveBot = getBot(cfg.larkAppId);
+        const liveCfg = liveBot.config;
+        const dispatchCliId = ds.session.cliLaunchSnapshot?.cliId ?? ds.session.cliId ?? liveCfg.cliId;
+        const dispatchCliPathOverride = ds.session.cliLaunchSnapshot?.cliPathOverride ?? ds.session.cliPathOverride ?? liveCfg.cliPathOverride;
         const input = buildNewTopicCliInput(
-          prompt, sessionId, cfg.cliId, cfg.cliPathOverride, undefined, undefined,
+          prompt, sessionId, dispatchCliId, dispatchCliPathOverride, undefined, undefined,
           await getAvailableBots(cfg.larkAppId, operation.chatId),
-          undefined, { name: getBot(cfg.larkAppId).botName, openId: getBot(cfg.larkAppId).botOpenId },
+          undefined, { name: liveBot.botName, openId: liveBot.botOpenId },
           localeForBot(cfg.larkAppId), sender,
-          { larkAppId: cfg.larkAppId, chatId: operation.chatId, trustedCaller: dispatchTrustedCaller },
+          {
+            larkAppId: cfg.larkAppId,
+            chatId: operation.chatId,
+            trustedCaller: dispatchTrustedCaller,
+            promptInjection: sessionPromptInjection(ds),
+            turnId: operation.sourceTurnId,
+            sessionBackendType: plannedOpeningBackendType(ds, dispatchCliId, liveCfg),
+          },
         );
         if (!forkWorker(ds, input, { turnId: operation.sourceTurnId, trustedCaller: input.trustedCaller })) {
           throw new Error('dispatch launch worker fork was rejected');
@@ -38674,6 +38760,18 @@ export async function startDaemon(botIndex?: number): Promise<void> {
             iso => new Date(iso).toLocaleString('zh-CN', { timeZone: scheduleTimeZone() }),
           );
           const runPrompt = [additionalPrompt, untilDonePrompt].filter(Boolean).join('\n\n') || undefined;
+          const assertExecutionCurrent = async (targetTask: typeof task, turnId: string) => {
+            // Re-read after preconditions/admission waits. A human can
+            // pause, revoke or edit while those awaits are outstanding.
+            const current = scheduleAuthorityStore?.getRecord(effectiveAppId, targetTask.id);
+            if (!current || (current.state !== 'active'
+              && !(current.state === 'paused'
+                && scheduler.admitManualRunTurn(targetTask.id, executionContext.runId, turnId, effectiveAppId)))) {
+              throw new Error('schedule authority changed before turn admission');
+            }
+            assertScheduledAuthorityCurrent(authority, current, { runId: executionContext.runId });
+            return current;
+          };
           try {
             const results = await executeScheduledTaskForTargets(
               task,
@@ -38686,21 +38784,15 @@ export async function startDaemon(botIndex?: number): Promise<void> {
                   refreshCliVersion,
                   runPrompt,
                   {
+                    assertExecutionCurrent: async (targetTask, turnId) => { await assertExecutionCurrent(targetTask, turnId); },
                     prepareTurnIdentity: async (session, turnId) => {
-                      // Re-read after preconditions/admission waits. A human can
-                      // pause, revoke or edit while those awaits are outstanding.
-                      const current = scheduleAuthorityStore?.getRecord(effectiveAppId, task.id);
-                      if (!current || (current.state !== 'active'
-                        && !(current.state === 'paused'
-                          && scheduler.admitManualRunTurn(task.id, executionContext.runId, turnId, effectiveAppId)))) {
-                        throw new Error('schedule authority changed before turn admission');
-                      }
-                      assertScheduledAuthorityCurrent(authority, current, { runId: executionContext.runId });
+                      const current = await assertExecutionCurrent(task, turnId);
                       await prepareTurnCliIdentity(session, turnId);
                       const prepared = scheduleAuthorityStore?.getRecord(effectiveAppId, task.id);
                       assertScheduledAuthorityCurrent(current, prepared, { runId: executionContext.runId, turnId });
                     },
                     runId: executionContext.runId,
+                    trigger: executionContext.trigger,
                   },
                 ),
               ),
@@ -38868,17 +38960,21 @@ export async function startDaemon(botIndex?: number): Promise<void> {
       try { sessionStore.updateSession(live.session); } catch { live.session.projectImportPending = true; }
     },
   });
+  const projectCardContext = (project: ProjectGroupState) => ({
+    dataDir: config.session.dataDir,
+    chatId: project.chatId,
+    larkAppId: cfg.larkAppId,
+    coordinatorSessionId: project.coordinatorSessionId,
+  });
   const projectCardRuntimeSync = createProjectCardRuntimeSync({
     larkAppId: cfg.larkAppId,
     listProjects: () => listProjectGroups(config.session.dataDir),
     readMode: chatId => readGroupCollaborationMode(config.session.dataDir, chatId),
     resolveRuntime: project => resolveProjectGroupCardRuntime(project, config.session.dataDir),
-    refresh: project => projectCoordinator.run({
-      dataDir: config.session.dataDir,
-      chatId: project.chatId,
-      larkAppId: cfg.larkAppId,
-      coordinatorSessionId: project.coordinatorSessionId,
-    }, { action: 'refresh' }),
+    refresh: (project, target) => projectCoordinator.refreshCard(projectCardContext(project), target),
+    isMessageUpdateExpired: error => error instanceof MessageUpdateExpiredError,
+    repostExpiredCard: (project, target) => projectCoordinator.repostExpiredCard(projectCardContext(project), target),
+    retryPendingCardPin: (project, messageId) => projectCoordinator.retryPendingCardPin(projectCardContext(project), messageId),
     forwardToCoordinator: (coordinatorAppId, chatId) => {
       const peer = findOnlineDaemon(coordinatorAppId, config.session.dataDir);
       if (!peer) return;
@@ -38903,8 +38999,8 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     void getProjectAttachmentSource(event.larkAppId, event.sessionId)
       .then(async source => {
         if (!source) return;
-        await projectWorkstreamAttachments.observe(source);
-        projectCardRuntimeSync.notify(source.chatId);
+        const projectChats = await projectWorkstreamAttachments.observe(source);
+        for (const chatId of new Set([source.chatId, ...projectChats])) projectCardRuntimeSync.notify(chatId);
       })
       .catch(() => logger.debug('[project] association projection pending; refresh can repair'));
     if (findActiveBySessionId(event.sessionId)?.session.projectImportPending) {
