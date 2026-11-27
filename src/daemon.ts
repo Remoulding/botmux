@@ -803,6 +803,7 @@ import { collabPayloadHash } from './services/collab-group-config.js';
 import { beginReplyTargetTurn, buildTurnParticipantsFrom, chatSessionAnsweredRootAtTopLevel, fallbackTurnId, frozenReplyContextForTurn, isHumanInboundTurnId, isSubstituteTurn, pickTurnReplyTarget, registryTurnMayAuthenticateHuman, resolveInboundReplyTarget, resolveSessionReplyTarget, syncReplyTargetState } from './core/reply-target.js';
 import { sameTrustedPrincipal } from './core/active-turn-authority.js';
 import { isSerialGroupInput, trustedSessionController } from './core/trusted-session-controller.js';
+import { decideBotAgentFollowUp, readBotAgentFollowUpMode } from './core/bot-agent-follow-up-policy.js';
 import {
   cancelCrossPrincipalInterruptionsForFeatureDisable,
   continueCrossPrincipalOwnerWait,
@@ -12714,7 +12715,11 @@ const handleAskRequest: Parameters<typeof ipcRoute>[2] = async (req, res) => {
           cleanInputAccepted: codexAppCleanInputAcceptedForSession(askSession),
         };
         const steerTarget = codexAsyncAnswerSteerTarget(asyncInput, steerFacts);
-        const steerable = codexAsyncAnswerSteerable(steerFacts) && input.codexAppInput !== undefined;
+        const askFollowUpMode = await readBotAgentFollowUpMode(boundAsk.larkAppId);
+        if (!isCurrent()) return false;
+        const steerable = askFollowUpMode !== 'queue'
+          && !(askFollowUpMode === 'steer' && isSerialGroupInput(askSession, trustedCaller))
+          && codexAsyncAnswerSteerable(steerFacts) && input.codexAppInput !== undefined;
         if (steerable && steerTarget !== undefined) input.codexAppInput = { ...input.codexAppInput!, steerTargetTurnId: steerTarget };
         if (!sendWorkerInput(askSession, input, turnId, { atMostOnce: true,
           trustedCaller, ...(steerable ? { codexAppSteerable: true as const } : {}) })) return false;
@@ -28419,6 +28424,7 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
   if (handleDocumentAskTextReply(data, ctx)) return;
   await prepareGroupBackground(data, ctx);
   const { chatId, messageId, chatType, larkAppId, replyRootId, substituteTrigger, messageListener } = ctx;
+  const newTopicFollowUpMode = await readBotAgentFollowUpMode(larkAppId);
   // Session-group birth re-homes the turn into the new group: replies/quotes
   // anchor on the in-group intro message, while `messageId` (the ORIGINAL
   // inbound message) keeps serving resource downloads / merge-forward
@@ -29293,7 +29299,9 @@ async function handleNewTopicAdmitted(data: any, ctx: RoutingContext): Promise<v
     // A brand-new session has no VC receiver yet; foreign-bot maps to the bot-sender
     // fact here. buildReservedInitialInput COPIES this onto the opening payload;
     // forkReservedInitialSession never infers it.
-    ...(computeCodexAppSteerable({
+    ...(newTopicFollowUpMode !== 'queue'
+      && !(newTopicFollowUpMode === 'steer' && chatType === 'group' && botCfg.groupSerialInput?.[chatId])
+      && computeCodexAppSteerable({
       // R7-B1: positive real-human gate — senderType must be 'user' AND not a
       // known peer bot (cross-ref fallback, matching the thread twin's foreign-bot
       // definition; an anomalous/missing sender_type from a known peer must not
@@ -32284,7 +32292,8 @@ async function handleThreadReplyAdmitted(
   // must FREEZE this into its opening payload — forkReservedInitialSession is
   // shared by bot-added / scheduler / system bootstrap and only COPIES an
   // explicit upstream true, never defaults it.
-  const codexAppSteerable = computeCodexAppSteerable({
+  const followUpMode = await readBotAgentFollowUpMode(larkAppId);
+  const inboundSteerable = computeCodexAppSteerable({
     // Positive real-human gate (R7-B1 fail-closed): senderType must be 'user'.
     // isForeignBot already folds in the isKnownPeerBot cross-ref fallback.
     humanSender: parsed.senderType === 'user',
@@ -32298,6 +32307,27 @@ async function handleThreadReplyAdmitted(
     vcMeetingReceiver: ds?.session.vcMeetingReceiver !== undefined,
     vcMeetingImTurnOrigin: !!ctx.vcMeetingImTurnOrigin,
     crossChatFollowUp: !!ctx.crossChatThreadFollowUp,
+  });
+  const followUpBot = getBot(larkAppId).config;
+  const followUpInit = ds?.initConfig;
+  const activeFollowUpPrincipal = ds?.activeInteractiveTurn;
+  const sameFollowUpPrincipal = !!activeFollowUpPrincipal
+    && (sameTrustedPrincipal(activeFollowUpPrincipal.caller, threadTrustedCaller)
+      || sameTrustedPrincipal(activeFollowUpPrincipal.controller, threadTrustedCaller));
+  const { codexAppSteerable, queueAfterActiveTurn: configuredSerialFollowUp } = decideBotAgentFollowUp({
+    mode: followUpMode,
+    inboundSteerable,
+    sameHumanPrincipal: parsed.senderType === 'user' && threadTrustedCaller?.senderType === 'user'
+      && threadTrustedCaller.requestLarkAppId === larkAppId && sameFollowUpPrincipal,
+    forceSerial: !!ds && isSerialGroupInput(ds, turnTrustedCaller),
+    runtime: {
+      cliId: followUpInit?.cliId ?? ds?.session.cliLaunchSnapshot?.cliId ?? ds?.session.cliId ?? followUpBot.cliId,
+      cliVersion: ds?.cliVersion && ds.cliVersion !== 'unknown' ? ds.cliVersion : followUpInit?.cliVersion,
+      backendType: followUpInit?.backendType ?? ds?.session.backendType,
+      rpcInput: followUpInit?.codexRpcInput,
+      agyTransport: followUpInit?.env?.AGY_BOTMUX_TRANSPORT ?? followUpBot.env?.AGY_BOTMUX_TRANSPORT,
+      disableCliBypass: followUpInit?.disableCliBypass ?? (followUpBot.disableCliBypass === true),
+    },
   });
 
   const liveTakeoverReady = !!ds?.worker && !ds.worker.killed
@@ -33177,6 +33207,7 @@ async function handleThreadReplyAdmitted(
               }
             : {}),
           ...(codexAppSteerable ? { codexAppSteerable: true } : {}),
+          ...(configuredSerialFollowUp && !ds.adoptedFrom ? { queueAfterActiveTurn: true as const } : {}),
           ...(ds.session.xpiSharedCwdAdmissionGroupId ? { atMostOnce: true as const } : {}),
           ...(turnTrustedCaller ? { trustedCaller: turnTrustedCaller } : {}),
           // Design §5.5: a main-topic handoff lands in this bot's ordinary
@@ -39397,6 +39428,7 @@ export async function startDaemon(botIndex?: number): Promise<void> {
     // completed/failed/cancelled after the fact). Keep the queue and dispatcher
     // live through worker teardown.
     await (await import('./services/constrained-invocation/daemon.js')).closeConstrainedInvocations();
+    await waitAllWithin([(await import('./core/dashboard-ipc-server.js')).closeBotAgentTeamReviews()], shutdownDeadlineMs);
     await waitAllWithin([stopInputCaptureRuntimes()], shutdownDeadlineMs);
     stopMaintenance();
     botmuxUpdateNotifier.stop();

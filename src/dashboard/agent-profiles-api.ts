@@ -7,6 +7,7 @@
  * DELETE /api/agents/:id                    — 删除定义及其全部关联
  * PUT    /api/agents/:id/links/:appId       — 关联（覆盖该 Bot 原有关联）
  * DELETE /api/agents/:id/links/:appId       — 解除关联
+ * GET/PUT /api/agents/bot-teams/:appId     — 读取/保存 Bot 团队职责和协作者
  *
  * 只管 agents.json。把 Agent 的值写进 Bot 由浏览器调用现有 `PUT /api/bots/:appId/<x>`
  * 完成（校验、热更新、写入不变量全部沿用），这里不做第二条 bots.json 写入路径。
@@ -19,6 +20,8 @@ import { jsonRes } from './http.js';
 import {
   AGENTS_MAX,
   agentLinkedBots,
+  emptyBotAgentTeam,
+  normalizeBotAgentTeam,
   normalizeAgentInput,
   type AgentProfile,
   type AgentProfilesDoc,
@@ -129,6 +132,14 @@ function requireKnownBot(deps: AgentProfilesApiDeps, appId: string): void {
   if (!deps.knownBotIds().has(appId)) throw new ApiError(404, 'bot_not_found');
 }
 
+function primaryOf(doc: AgentProfilesDoc, appId: string): string | null {
+  return Object.hasOwn(doc.links, appId) ? doc.links[appId] : null;
+}
+
+function teamOf(doc: AgentProfilesDoc, appId: string) {
+  return doc.botTeams && Object.hasOwn(doc.botTeams, appId) ? doc.botTeams[appId] : emptyBotAgentTeam();
+}
+
 function decodeSegment(segment: string): string {
   try { return decodeURIComponent(segment); } catch { throw new ApiError(400, 'bad_path'); }
 }
@@ -145,9 +156,43 @@ export async function handleAgentProfilesApi(
   const agentsPath = (deps.agentsPath ?? defaultAgentProfilesPath)();
   const now = deps.now ?? Date.now;
   const linkMatch = /^\/api\/agents\/([^/]+)\/links\/([^/]+)$/.exec(path);
+  const teamMatch = /^\/api\/agents\/bot-teams\/([^/]+)$/.exec(path);
   const agentMatch = /^\/api\/agents\/([^/]+)$/.exec(path);
 
   try {
+    if (teamMatch) {
+      if (!deps.canManageHost) throw new ApiError(403, 'forbidden');
+      const appId = decodeSegment(teamMatch[1]);
+      requireKnownBot(deps, appId);
+      if (req.method === 'GET') {
+        const doc = await readAgentProfiles(agentsPath);
+        jsonRes(res, 200, { ok: true, primaryAgentId: primaryOf(doc, appId), team: teamOf(doc, appId) });
+        return true;
+      }
+      if (req.method !== 'PUT') throw new ApiError(405, 'method_not_allowed');
+      const body = await readJsonBody(req);
+      const team = normalizeBotAgentTeam(body);
+      if (!team) throw new ApiError(400, 'invalid_bot_team');
+      const result = await mutateAgentProfiles(agentsPath, doc => {
+        const primaryAgentId = primaryOf(doc, appId);
+        const current = teamOf(doc, appId);
+        if (body.primaryAgentId !== primaryAgentId || team.revision !== current.revision) {
+          throw new ApiError(409, 'bot_team_revision_conflict');
+        }
+        if (!primaryAgentId) throw new ApiError(400, 'bot_team_primary_required');
+        for (const member of team.collaborators) {
+          if (member.agentId === primaryAgentId) throw new ApiError(400, 'bot_team_primary_is_collaborator');
+          requireAgent(doc, member.agentId);
+        }
+        const revision = team.revision + 1;
+        if (!Number.isSafeInteger(revision)) throw new ApiError(409, 'bot_team_revision_exhausted');
+        const next = { ...team, revision };
+        doc.botTeams = { ...doc.botTeams, [appId]: next };
+        return { write: true, result: { primaryAgentId, team: next } };
+      });
+      jsonRes(res, 200, { ok: true, ...result });
+      return true;
+    }
     if (req.method === 'GET' && path === '/api/agents') {
       const doc = await readAgentProfiles(agentsPath);
       jsonRes(res, 200, { ok: true, ...snapshot(doc, deps.knownBotIds()) });
@@ -199,8 +244,15 @@ export async function handleAgentProfilesApi(
       const result = await mutateAgentProfiles(agentsPath, doc => {
         requireAgent(doc, id);
         const unlinked = agentLinkedBots(doc, id);
+        if (Object.values(doc.botTeams ?? {}).some(team => team.collaborators.some(member => member.agentId === id))
+            || unlinked.some(appId => teamOf(doc, appId).collaborators.length > 0)) {
+          throw new ApiError(409, 'agent_bound_to_bot_team');
+        }
         doc.agents = doc.agents.filter(entry => entry.id !== id);
-        for (const appId of unlinked) delete doc.links[appId];
+        for (const appId of unlinked) {
+          delete doc.links[appId];
+          if (doc.botTeams) delete doc.botTeams[appId];
+        }
         return { write: true, result: { unlinked, doc } };
       });
       jsonRes(res, 200, { ok: true, unlinked: result.unlinked, ...snapshot(result.doc, deps.knownBotIds()) });
@@ -213,15 +265,20 @@ export async function handleAgentProfilesApi(
       if (req.method === 'PUT') requireKnownBot(deps, appId);
       const result = await mutateAgentProfiles(agentsPath, doc => {
         requireAgent(doc, id);
-        const previous = doc.links[appId] ?? null;
+        const previous = primaryOf(doc, appId);
         if (req.method === 'PUT') {
           if (previous === id) return { write: false, result: { previous, doc } };
+          if (teamOf(doc, appId).collaborators.some(member => member.agentId === id)) {
+            throw new ApiError(409, 'bot_team_primary_is_collaborator');
+          }
           doc.links[appId] = id;
           return { write: true, result: { previous, doc } };
         }
         // 只解除「确实关联到这个 Agent」的边：并发下已改关联到别的 Agent 时不误删。
         if (previous !== id) return { write: false, result: { previous, doc } };
+        if (teamOf(doc, appId).collaborators.length > 0) throw new ApiError(409, 'bot_team_has_collaborators');
         delete doc.links[appId];
+        if (doc.botTeams) delete doc.botTeams[appId];
         return { write: true, result: { previous, doc } };
       });
       jsonRes(res, 200, { ok: true, previous: result.previous, ...snapshot(result.doc, deps.knownBotIds()) });

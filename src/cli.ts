@@ -6945,6 +6945,59 @@ async function postSessionCliIpc(
     : loopbackFetch(`http://127.0.0.1:${ipcPort}${path}`, init);
 }
 
+/** Owner-turn-only collaboration over explicit stdin text. */
+async function cmdCollaborate(argv: string[]): Promise<void> {
+  const [action, first, second] = argv;
+  const usage = 'botmux collaborate list | start <agent-id> <request-id> < task.txt | status <task-id> | cancel <task-id>';
+  if (action === '--help' || action === '-h') { console.log(usage); return; }
+  const valid = action === 'list' ? argv.length === 1
+    : action === 'start' ? argv.length === 3
+    : (action === 'status' || action === 'cancel') && argv.length === 2;
+  if (!valid) { console.error(usage); process.exitCode = 2; return; }
+  const context = findAncestorSessionContext();
+  const sessionId = context?.sessionId;
+  const relayDir = process.env.BOTMUX_SEND_RELAY;
+  const claim = sessionId ? readManagedOriginCapability(
+    resolveDataDir(), sessionId, relayDir, process.env.BOTMUX_ORIGIN_CHANNEL_ID,
+  ) : undefined;
+  const larkAppId = claim?.larkAppId ?? process.env.BOTMUX_LARK_APP_ID;
+  if (!sessionId || !claim?.turnId || !larkAppId || (context?.turnId && context.turnId !== claim.turnId)) {
+    console.error('botmux collaborate: 仅可在已授权的 BotMux 当前回合调用');
+    process.exitCode = 1;
+    return;
+  }
+  const body: Record<string, unknown> = {
+    action, originCapability: claim.capability, originTurnId: claim.turnId,
+    originDispatchAttempt: claim.dispatchAttempt,
+  };
+  try {
+    if (action === 'start') {
+      if (process.stdin.isTTY) throw new Error('task text is required on stdin');
+      const chunks: Buffer[] = [];
+      let total = 0;
+      for await (const chunk of process.stdin) {
+        const bytes = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        total += bytes.length;
+        if (total > 48_000) throw new Error('task text exceeds input limit');
+        chunks.push(bytes);
+      }
+      body.profileId = first;
+      body.requestId = second;
+      body.task = Buffer.concat(chunks).toString('utf8');
+    } else if (action !== 'list') body.id = first;
+    const response = await postCurrentSessionDaemonRoute({
+      path: `/api/sessions/${encodeURIComponent(sessionId)}/agent-team-review`,
+      sessionId, larkAppId, body, originClaim: claim, signal: AbortSignal.timeout(15_000),
+    });
+    const result = await response.json();
+    console.log(JSON.stringify(result));
+    if (!response.ok) process.exitCode = 1;
+  } catch (error) {
+    console.error(`botmux collaborate: ${error instanceof Error ? error.message : 'review request failed'}`);
+    process.exitCode = 1;
+  }
+}
+
 /** `botmux board attach` 的说明页 / 视频：正文是文件原始字节。鉴权同 postSessionCliIpc，capability 放请求头。 */
 async function postBoardExplainerUpload(
   ipcPort: number,
@@ -8923,6 +8976,7 @@ ${SEND_HELP_BODY}
                                        自动化会话接口：后台运行、查询结果、
                                        并按需发布/绑定到群或话题
   dispatch --bot <name> [...]          多话题编排：开子话题并把 bot 派进去（详见 \`botmux dispatch --help\`）
+  collaborate list|start|status|cancel  同一 Bot 内协作者复核（实验；仅当前回合）
   assign status|recommend|run|history  任务分配：结合画像与实时状态选 Bot 并派发/兜底（详见 \`botmux assign --help\`）
   report [...]                         交接 Review / 进展 / 结果并继承会话位置（详见 \`botmux report --help\`）
   project init|status|update|close|resume [...]
@@ -23466,6 +23520,7 @@ switch (command) {
   }
   case 'dispatch': await cmdDispatch(process.argv.slice(3)); break;
   case 'assign':   await cmdAssign(process.argv.slice(3)); break;
+  case 'collaborate': await cmdCollaborate(process.argv.slice(3)); break;
   case 'report': await cmdReport(process.argv.slice(3)); break;
   case 'grant': await cmdExactChatGrant(process.argv.slice(3)); break;
   case 'create-group': await cmdCreateGroup(process.argv.slice(3)); break;

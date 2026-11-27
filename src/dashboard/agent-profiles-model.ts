@@ -93,8 +93,47 @@ export interface AgentProfile extends AgentSectionsConfig {
 export interface AgentProfilesDoc {
   version: typeof AGENT_PROFILES_VERSION;
   agents: AgentProfile[];
-  /** larkAppId → agentId。一个 Bot 至多关联一个 Agent。 */
+  /** larkAppId → 主 Agent ID。保留原有同步关联。 */
   links: Record<string, string>;
+  /** 角色、协作者和跟进策略；主 Agent 的唯一权威来源是 links。 */
+  botTeams?: Record<string, BotAgentTeam>;
+}
+
+export type BotAgentFollowUpMode = 'queue' | 'steer';
+
+export interface BotAgentTeam {
+  revision: number;
+  primaryRole: string;
+  /** Missing preserves the adapter default for previously configured Bots. */
+  followUpMode?: BotAgentFollowUpMode;
+  collaborators: { agentId: string; role: string }[];
+}
+
+export const BOT_TEAM_MAX_COLLABORATORS = 6;
+export const BOT_TEAM_ROLE_MAX = 500;
+
+export function emptyBotAgentTeam(): BotAgentTeam {
+  return { revision: 0, primaryRole: '', collaborators: [] };
+}
+
+export function normalizeBotAgentTeam(raw: unknown): BotAgentTeam | null {
+  if (!isRecord(raw) || !Number.isSafeInteger(raw.revision) || Number(raw.revision) < 0
+      || typeof raw.primaryRole !== 'string' || raw.primaryRole.trim().length > BOT_TEAM_ROLE_MAX
+      || (raw.followUpMode !== undefined && raw.followUpMode !== 'queue' && raw.followUpMode !== 'steer')
+      || !Array.isArray(raw.collaborators) || raw.collaborators.length > BOT_TEAM_MAX_COLLABORATORS) return null;
+  const collaborators: BotAgentTeam['collaborators'] = [];
+  const used = new Set<string>();
+  for (const item of raw.collaborators) {
+    if (!isRecord(item) || !isAgentId(item.agentId) || used.has(item.agentId)
+        || typeof item.role !== 'string' || !item.role.trim()
+        || item.role.trim().length > BOT_TEAM_ROLE_MAX) return null;
+    used.add(item.agentId);
+    collaborators.push({ agentId: item.agentId, role: item.role.trim() });
+  }
+  return {
+    revision: Number(raw.revision), primaryRole: raw.primaryRole.trim(), collaborators,
+    ...(raw.followUpMode === undefined ? {} : { followUpMode: raw.followUpMode }),
+  };
 }
 
 export type NormalizeResult<T> = { ok: true; value: T } | { ok: false; error: string };
@@ -249,6 +288,18 @@ export function normalizeAgentProfilesDoc(raw: unknown): { doc: AgentProfilesDoc
     for (const [appId, agentId] of Object.entries(raw.links)) {
       if (appId && typeof agentId === 'string' && seen.has(agentId)) doc.links[appId] = agentId;
     }
+  }
+  if (isRecord(raw.botTeams)) {
+    const entries = Object.entries(raw.botTeams).flatMap(([appId, rawTeam]) => {
+      const team = normalizeBotAgentTeam(rawTeam);
+      if (!team || !team.revision || !Object.hasOwn(doc.links, appId)
+          || team.collaborators.some(item => !seen.has(item.agentId) || item.agentId === doc.links[appId])) {
+        dropped.push(`botTeam:${appId}`);
+        return [];
+      }
+      return [[appId, team] as const];
+    });
+    if (entries.length) doc.botTeams = Object.fromEntries(entries);
   }
   return { doc, dropped };
 }

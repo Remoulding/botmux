@@ -1,4 +1,7 @@
 import { isFeedGroupSelection, setChatFeedGroup } from '../services/chat-feed-groups.js';
+import { createBotAgentTeamCoordinator } from '../services/bot-agent-team-coordinator.js';
+import { BotAgentReviewError } from '../services/bot-agent-review-runtime.js';
+import { BotAgentTaskJournalError } from '../services/bot-agent-task-journal.js';
 import { readOncallDeploymentEnv } from '../services/oncall-deployment-config.js';
 import { loadOncallPresetOptions } from '../services/oncall-preset-options.js';
 import { loadOncallGroupTarget, readOncallGroupSettings, saveOncallGroupTarget } from '../services/oncall-group-client.js';
@@ -1415,6 +1418,7 @@ export function routeHasNarrowUntrustedAuth(method: string, pathname: string): b
   // sessionId + 按 managedTurnOrigin.turnId 权威取（同 /close 姿势）。
   if (method === 'POST' && /^\/api\/sessions\/[^/]+\/prompt-ctx\/claim$/.test(pathname)) return true;
   if (method === 'POST' && /^\/api\/sessions\/[^/]+\/native-subagent-runtime$/.test(pathname)) return true;
+  if (method === 'POST' && /^\/api\/sessions\/[^/]+\/agent-team-review$/.test(pathname)) return true;
   if (method === 'POST' && pathname === '/api/hooks/emit') return true;
   if (method === 'POST' && pathname === '/api/attention') return true;
   // A sandboxed report cannot read the host HMAC secret. This narrow route
@@ -4053,6 +4057,88 @@ function sessionCliIpcAuth(
   }
   return { ok: true };
 }
+
+let botAgentTeamRuntime: ReturnType<typeof createBotAgentTeamCoordinator> | undefined;
+let botAgentTeamClosing = false;
+
+export async function closeBotAgentTeamReviews(): Promise<void> {
+  botAgentTeamClosing = true;
+  await botAgentTeamRuntime?.close();
+}
+
+function botAgentDshLocalConfig() {
+  const modulesDir = process.env.BOTMUX_AGENT_TEAM_DSH_MODULES_DIR;
+  const upstreamBaseUrl = process.env.BOTMUX_AGENT_TEAM_DSH_LOCAL_URL;
+  return modulesDir && upstreamBaseUrl ? { modulesDir, upstreamBaseUrl } : undefined;
+}
+
+ipcRoute('POST', '/api/sessions/:sessionId/agent-team-review', async (req, res, params) => {
+  const body = await readJsonBody<Record<string, unknown>>(req, 64 * 1024).catch(() => undefined);
+  const ds = findActiveBySessionId(params.sessionId);
+  const origin = ds?.managedTurnOrigin;
+  const decision = authorizeSessionScopedIpc({
+    trustedHost: false, sessionExists: !!ds, receiverSession: !!ds?.session.vcMeetingReceiver,
+    allowReceiver: false, sessionId: params.sessionId, liveOrigin: origin,
+    claimedCapability: typeof body?.originCapability === 'string' ? body.originCapability : undefined,
+    claimedTurnId: typeof body?.originTurnId === 'string' ? body.originTurnId : undefined,
+    claimedDispatchAttempt: typeof body?.originDispatchAttempt === 'number' ? body.originDispatchAttempt : undefined,
+  });
+  if (!decision.ok) return jsonRes(res, 403, { ok: false, error: decision.error });
+  if (body?.originTurnId !== origin?.turnId || body?.originDispatchAttempt !== origin?.dispatchAttempt) {
+    return jsonRes(res, 403, { ok: false, error: 'origin_unproven' });
+  }
+  const turnId = origin?.turnId;
+  const admittedAttempt = origin?.dispatchAttempt;
+  const caller = origin?.trustedCaller;
+  if (!ds || !turnId || !caller?.requestUserOpenId || !body || ds.larkAppId !== cachedLarkAppId
+      || origin?.provenanceIncomplete || origin?.speakers?.some(speaker => speaker.openId !== caller.requestUserOpenId)
+      || ds.session.headless || ds.session.status === 'closed') {
+    return jsonRes(res, 403, { ok: false, error: 'review_owner_turn_required' });
+  }
+  // Reuse direct-human owner/admin checks and deliberately omit steward mode:
+  // no scheduled, recovery, ambient or peer Bot authority for this entrypoint.
+  const authority = authorizeTaskRoutingSessionAction({
+    action: 'run', larkAppId: ds.larkAppId, chatId: ds.chatId, chatType: ds.chatType,
+    scope: ds.scope, session: ds.session, transportDisabled: sessionTransportDisabled(ds),
+    turnId, liveTrustedCaller: caller,
+    adminOpenIds: getDashboardAdminOpenIds(ds.larkAppId),
+    canOperate: (openId, unionId) => canOperate(ds.larkAppId, ds.chatId, openId, unionId),
+  });
+  if (!authority.ok || authority.turnId !== turnId) {
+    return jsonRes(res, 403, { ok: false, error: 'review_owner_turn_required' });
+  }
+  if ((!process.env.BOTMUX_AGENT_TEAM_REVIEW_AUTH_DIR && !botAgentDshLocalConfig()) || botAgentTeamClosing) {
+    return jsonRes(res, 503, { ok: false, error: 'review_feature_disabled' });
+  }
+  const admittedCapability = origin?.capability;
+  const stillCurrent = () => !botAgentTeamClosing && findActiveBySessionId(params.sessionId) === ds
+    && ds.session.status !== 'closed' && ds.managedTurnOrigin === origin
+    && origin?.turnId === turnId && origin.capability === admittedCapability
+    && origin.dispatchAttempt === admittedAttempt
+    && !origin?.provenanceIncomplete
+    && !origin?.speakers?.some(speaker => speaker.openId !== caller.requestUserOpenId);
+  try {
+    const runtime = botAgentTeamRuntime ??= createBotAgentTeamCoordinator({
+      dataDir: config.session.dataDir, authRoot: () => process.env.BOTMUX_AGENT_TEAM_REVIEW_AUTH_DIR,
+      dshLocal: botAgentDshLocalConfig,
+    });
+    const result = await runtime.handle({
+      botAppId: ds.larkAppId, sessionId: ds.session.sessionId, turnId,
+      effectiveCliId: ds.session.cliId ?? getBot(ds.larkAppId).config.cliId,
+    }, body, stillCurrent);
+    if (!stillCurrent()) return jsonRes(res, 409, { ok: false, error: 'review_turn_changed' });
+    return jsonRes(res, 200, { ok: true, ...result });
+  } catch (error) {
+    if (error instanceof BotAgentReviewError || error instanceof BotAgentTaskJournalError) {
+      const code = error.code;
+      const status = code === 'review_not_found' ? 404
+        : ['capacity_reached', 'journal_capacity_reached', 'request_conflict', 'review_turn_changed'].includes(code) ? 409
+        : code === 'journal_corrupt' ? 500 : 400;
+      return jsonRes(res, status, { ok: false, error: code });
+    }
+    return jsonRes(res, 500, { ok: false, error: 'review_runtime_unavailable' });
+  }
+});
 
 const activeProjectImportDeliveries = new Map<string, import('../services/project-import-notifications.js').ProjectImportSnapshot>();
 function rememberActiveProjectImportDelivery(

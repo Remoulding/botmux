@@ -329,7 +329,7 @@ export function shouldArmSpawnArgvInitialPromptBusy(opts: {
 }
 
 /** Stop this batch when back-to-back writes are disabled or either side of the
- *  queue boundary is durable. A message can arrive while writeInput is awaiting
+ *  queue boundary is durable or explicitly serial. A message can arrive while writeInput is awaiting
  *  its receipt; `isFlushing` admits it to the queue so the active drain can see
  *  it, but an opted-in adapter must leave it there until the next real idle
  *  edge. */
@@ -339,6 +339,8 @@ export function shouldStopPendingBatch(
   allowBackToBackWrites = true,
 ): boolean {
   return !allowBackToBackWrites
+    || written.queueAfterActiveTurn === true
+    || next?.queueAfterActiveTurn === true
     || written.dispatchAttempt !== undefined
     || next?.dispatchAttempt !== undefined
     || !!written.queuedActivationToken

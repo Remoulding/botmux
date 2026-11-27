@@ -545,6 +545,44 @@ describe('empty-started session — first real business turn must use the new-to
     expect(opts?.codexAppSteerable).toBe(true);
   });
 
+  it.each([
+    { cliId: 'codex-app', version: '1.0.0', serial: false },
+    { cliId: 'codex', version: '0.172.0', serial: false },
+    { cliId: 'antigravity', version: '1.5.16', serial: false },
+    { cliId: 'traex', version: '0.214.1', serial: false },
+    { cliId: 'pi', version: '1.6.1', serial: false },
+    { cliId: 'dsh', version: '0.2.2', serial: true },
+  ] as const)('admission reloads this Bot’s mode before routing $cliId', async ({ cliId, version, serial }) => {
+    const anchor = 'om_follow_up_settings_root';
+    const appConfig = {
+      larkAppId: APP, larkAppSecret: 's', cliId, allowedUsers: [OWNER],
+      oncallChats: [{ chatId: CHAT, workingDir: '/tmp' }],
+    };
+    registerBot(appConfig).resolvedAllowedUsers = [OWNER];
+    writeBots([appConfig]);
+    const ds = seedEmptyStarted(anchor, { cliId, pending: false, hasHistory: true });
+    ds.cliVersion = version;
+    ds.session.backendType = 'tmux';
+    for (const [index, followUpMode] of ['queue', 'steer'].entries()) {
+      writeFileSync(join(home, 'agents.json'), JSON.stringify({
+        version: 1,
+        agents: [{ id: 'ag_main', name: 'Main', exec: { cliId } }],
+        links: { [APP]: 'ag_main' },
+        botTeams: { [APP]: { revision: index + 1, primaryRole: '', collaborators: [], followUpMode } },
+      }));
+      ds.activeInteractiveTurn = {
+        turnId: 'om_running_original',
+        caller: { requestLarkAppId: APP, requestUserOpenId: OWNER, senderType: 'user' },
+      };
+      const turnId = 'om_follow_up_' + followUpMode;
+      await handleThreadReply(makeEventData(turnId, '补充只读测试说明', anchor), makeCtx(anchor, turnId));
+      const opts = mocks.sendWorkerInput.mock.calls[index]?.[3];
+      expect(opts).toBeDefined();
+      expect(opts?.queueAfterActiveTurn).toBe(followUpMode === 'queue' || serial ? true : undefined);
+      expect(opts?.codexAppSteerable).toBe(followUpMode === 'steer' && cliId === 'codex-app' ? true : undefined);
+    }
+  });
+
   it('live worker: a foreign-bot @steer turn is steerable and the directive is not model content', async () => {
     const anchor = 'om_bot_steer_root';
     registerBot({

@@ -15,6 +15,7 @@ import {
 import { DropdownField, ModelPickerField } from './field-controls.js';
 import { cliAvailabilityStatus, useCliAvailability } from './cli-availability.js';
 import { ModalDialog } from './modal-dialog.js';
+import { BotAgentTeam } from './bot-agent-team.js';
 import { BotMultiSelect } from './bot-multi-select.js';
 import { confirm } from './confirm-modal.js';
 import { toast } from './toast.js';
@@ -70,8 +71,8 @@ import { DEFAULT_AGENT_GRAPH_METRICS, agentPortOffset, edgePath, layoutAgentGrap
 import { hashQueryParam } from './dashboard-routes.js';
 
 type Translate = ReturnType<typeof useT>;
-type View = 'graph' | 'list';
-type LinkTarget = { appId: string; agentId: string | null };
+type View = 'graph' | 'list' | 'teams';
+type LinkTarget = { appId: string; agentId: string | null; requirePrimary?: boolean; collaboratorIds?: readonly string[] };
 
 // ─── 展示辅助 ────────────────────────────────────────────────────────────────
 
@@ -293,7 +294,11 @@ export function AgentsPage() {
   let body: React.ReactNode;
   if (loading) body = <LoadingState label={tr('agents.loading')} />;
   else if (loadError && bots.length === 0) body = <div className="ag-empty">{loadError}</div>;
-  else if (view === 'graph') {
+  else if (view === 'teams') {
+    body = <BotAgentTeam bots={bots.map(bot => ({ appId: bot.larkAppId, name: botName(bot) }))}
+      profiles={snapshot.agents} links={snapshot.links} canEdit={canEdit}
+      onOpenLink={(appId, agentId, collaboratorIds) => setLinkTarget({ appId, agentId, requirePrimary: true, collaboratorIds })} />;
+  } else if (view === 'graph') {
     body = (
       <AgentGraphView
         agents={snapshot.agents}
@@ -340,7 +345,7 @@ export function AgentsPage() {
         </div>
         <div className="page-heading-actions">
           <div className="insight-tabs ag-view-tabs" role="tablist" aria-label={tr('agents.title')}>
-            {(['graph', 'list'] as const).map(key => (
+            {(canEdit ? ['graph', 'list', 'teams'] as const : ['graph', 'list'] as const).map(key => (
               <button
                 key={key}
                 type="button"
@@ -349,7 +354,7 @@ export function AgentsPage() {
                 aria-selected={view === key}
                 onClick={() => setView(key)}
               >
-                {tr(key === 'graph' ? 'agents.viewGraph' : 'agents.viewList')}
+                {tr(key === 'graph' ? 'agents.viewGraph' : key === 'list' ? 'agents.viewList' : 'botAgentTeam.title')}
               </button>
             ))}
           </div>
@@ -1291,17 +1296,18 @@ function LinkDialog(props: {
                 role="radio"
                 aria-checked={chosen === agent.id}
                 className={`ag-choice${chosen === agent.id ? ' on' : ''}`}
-                disabled={busy}
+                disabled={busy || target.collaboratorIds?.includes(agent.id)}
+                title={target.collaboratorIds?.includes(agent.id) ? tr('botAgentTeam.removeBeforePrimary') : undefined}
                 onClick={() => setChosen(agent.id)}
               >
                 <CliBadge cliKey={agent.exec?.cliId} cliState={props.cliState} size="sm" />
                 <span className="ag-choice-tx">
                   <b>{agent.name}{agent.id === current ? <em>{tr('agents.currentMark')}</em> : null}</b>
-                  <span>{agentSubtitle(tr, props.cliState, agent, true)}</span>
+                  <span>{target.collaboratorIds?.includes(agent.id) ? tr('botAgentTeam.removeBeforePrimary') : agentSubtitle(tr, props.cliState, agent, true)}</span>
                 </span>
               </button>
             ))}
-            <button
+            {!target.requirePrimary && <button
               type="button"
               role="radio"
               aria-checked={chosen === null}
@@ -1314,7 +1320,7 @@ function LinkDialog(props: {
                 <b>{tr('agents.standaloneShort')}{current === null ? <em>{tr('agents.currentMark')}</em> : null}</b>
                 <span>{tr('agents.standaloneHint')}</span>
               </span>
-            </button>
+            </button>}
           </div>
           <div className="ag-link-preview">
             {action === 'unlink' ? <p className="ag-note">{tr('agents.unlinkNote')}</p> : null}

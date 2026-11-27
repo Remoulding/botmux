@@ -36856,3 +36856,49 @@ button.wc-done { min-width: 62px; box-shadow: none; }
   .wc-guide-actions { order: 2; }
   .wc-guide-actions:empty { display: none; }
 }
+
+/* Bot-level Agent roster */
+.bot-agent-team {
+  display: grid;
+  gap: var(--sp-2);
+  max-width: 720px;
+  padding: var(--sp-4);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-lg);
+  background: var(--surface);
+}
+
+.bot-agent-team h2,
+.bot-agent-team p {
+  margin: 0;
+}
+
+.bot-agent-team form,
+.bot-agent-team fieldset {
+  display: grid;
+  min-width: 0;
+  gap: var(--sp-2);
+}
+
+.bot-agent-team fieldset {
+  margin: 0;
+  padding: var(--sp-3);
+  border: 1px solid var(--border-soft);
+  border-radius: var(--radius-md);
+}
+
+.bot-agent-team select,
+.bot-agent-team textarea {
+  width: 100%;
+  box-sizing: border-box;
+  font-size: max(1rem, 1em);
+}
+
+.bot-agent-team textarea { resize: vertical; }
+
+.bot-agent-team-primary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--sp-2);
+}

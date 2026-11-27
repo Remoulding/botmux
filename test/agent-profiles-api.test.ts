@@ -159,3 +159,70 @@ describe('/api/agents zero injection', () => {
       .toBe('promptInjection:invalid_prompt_injection');
   });
 });
+
+describe('Bot Agent team', () => {
+  const url = '/api/agents/bot-teams/cli_a';
+  async function setup() {
+    const main = (await call('POST', '/api/agents', { agent, linkBots: ['cli_a'] })).body.agent.id as string;
+    const review = (await call('POST', '/api/agents', { agent: { name: '独立复核', exec: { cliId: 'antigravity' } } })).body.agent.id as string;
+    const verify = (await call('POST', '/api/agents', { agent: { name: '用例验证', exec: { cliId: 'traex' } } })).body.agent.id as string;
+    const change = { revision: 0, primaryAgentId: main, primaryRole: '统筹交付',
+      collaborators: [{ agentId: review, role: '独立审查' }, { agentId: verify, role: '用例验证' }] };
+    return { main, review, verify, change };
+  }
+
+  it('keeps the existing association as the only primary and saves collaborators by Bot', async () => {
+    const { main, change } = await setup();
+    expect(await call('GET', url)).toEqual({ status: 200, body: { ok: true,
+      primaryAgentId: main, team: { revision: 0, primaryRole: '', collaborators: [] } } });
+    expect(await call('PUT', url, change)).toMatchObject({ status: 200,
+      body: { primaryAgentId: main, team: { revision: 1, collaborators: change.collaborators } } });
+    expect(await call('GET', url)).toMatchObject({ status: 200,
+      body: { primaryAgentId: main, team: { primaryRole: change.primaryRole, collaborators: change.collaborators } } });
+    expect((await call('GET', '/api/agents')).body.links).toEqual({ cli_a: main });
+    expect((await call('GET', '/api/agents/bot-teams/cli_b')).body).toMatchObject({
+      primaryAgentId: null, team: { revision: 0, collaborators: [] },
+    });
+  });
+
+  it('validates and persists the optional main follow-up mode separately per Bot', async () => {
+    const { change } = await setup();
+    for (const invalid of ['send-now', null, false]) {
+      expect((await call('PUT', url, { ...change, followUpMode: invalid })).status).toBe(400);
+    }
+    expect((await call('PUT', url, { ...change, followUpMode: 'queue' })).status).toBe(200);
+    expect((await call('GET', url)).body.team.followUpMode).toBe('queue');
+    expect((await call('GET', '/api/agents/bot-teams/cli_b')).body.team).not.toHaveProperty('followUpMode');
+    expect((await call('PUT', url, { ...change, revision: 1, followUpMode: 'steer' })).status).toBe(200);
+    expect((await call('GET', url)).body.team.followUpMode).toBe('steer');
+    expect((await call('PUT', url, { ...change, revision: 2 })).status).toBe(200);
+    expect((await call('GET', url)).body.team).not.toHaveProperty('followUpMode');
+  });
+
+  it('blocks cross-editor overwrites, wrong primary and unmanaged access', async () => {
+    const { verify, change } = await setup();
+    expect(await call('PUT', url, { ...change, primaryAgentId: verify })).toMatchObject({
+      status: 409, body: { error: 'bot_team_revision_conflict' },
+    });
+    const result = await Promise.all([call('PUT', url, change), call('PUT', url, { ...change, primaryRole: '另一个编辑' })]);
+    expect(result.map(x => x.status).sort()).toEqual([200, 409]);
+    deps.canManageHost = false;
+    expect((await call('GET', url)).status).toBe(403);
+    expect((await call('PUT', url, change)).status).toBe(403);
+  });
+
+  it('preserves membership invariants on legacy main/link/delete paths', async () => {
+    const { main, review, change } = await setup();
+    expect((await call('PUT', url, { ...change, collaborators: [{ agentId: main, role: 'duplicate' }] })).status).toBe(400);
+    expect((await call('PUT', url, { ...change, collaborators: [change.collaborators[0], change.collaborators[0]] })).status).toBe(400);
+    expect((await call('PUT', url, change)).status).toBe(200);
+    expect((await call('DELETE', `/api/agents/${main}/links/cli_a`)).status).toBe(409);
+    expect((await call('PUT', `/api/agents/${review}/links/cli_a`)).status).toBe(409);
+    expect((await call('DELETE', `/api/agents/${main}`)).status).toBe(409);
+    expect((await call('DELETE', `/api/agents/${review}`)).status).toBe(409);
+    expect((await call('PUT', url, { ...change, revision: 1, collaborators: [] })).status).toBe(200);
+    expect((await call('DELETE', `/api/agents/${main}/links/cli_a`)).status).toBe(200);
+    expect((await call('GET', url)).body).toMatchObject({ primaryAgentId: null, team: { revision: 0 } });
+    expect((await call('PUT', url, { ...change, primaryAgentId: null })).body.error).toBe('bot_team_primary_required');
+  });
+});

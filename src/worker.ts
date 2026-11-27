@@ -29699,6 +29699,7 @@ async function flushPending(): Promise<void> {
   isFlushing = true;
   const promptReadyAtFlushStart = isPromptReady;
   let itemsWrittenInThisFlush = 0;
+  let stoppedOnSerialInputBoundary = false;
   // An input-box hold wrote nothing, so the CLI is as idle as this flush found
   // it. Inputs that cannot type ahead (durable attempts) need that readiness
   // back for the hold's re-check to reach them on a screen that stays silent.
@@ -31440,7 +31441,11 @@ async function flushPending(): Promise<void> {
         item,
         pendingMessages[0],
         allowBackToBackWrites,
-      )) break;
+      )) {
+        stoppedOnSerialInputBoundary = item.queueAfterActiveTurn === true
+          || pendingMessages[0]?.queueAfterActiveTurn === true;
+        break;
+      }
     }
   } finally {
     if (cliSubmissionInFlight) settleSubmission(cliSubmissionInFlight.item);
@@ -31456,7 +31461,8 @@ async function flushPending(): Promise<void> {
     // held. Consume that terminal edge after release, once, so the next exact
     // FIFO turn cannot be stranded. A blocked flush writes zero items and never
     // schedules itself again.
-    if (serialRemoteTurns && itemsWrittenInThisFlush > 0 && isPromptReady && pendingMessages.length > 0) {
+    if ((serialRemoteTurns || stoppedOnSerialInputBoundary)
+      && itemsWrittenInThisFlush > 0 && isPromptReady && pendingMessages.length > 0) {
       queueMicrotask(() => { void flushPending(); });
     }
     // A write that failed or stopped the batch skipped the post-write re-drive.
